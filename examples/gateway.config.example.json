@@ -1,0 +1,29 @@
+{
+  "bm25": {
+    "mode": "local",
+    "url": "http://127.0.0.1:8020",
+    "timeoutSec": 30
+  },
+  "embedding": {
+    "mode": "local",
+    "url": "http://127.0.0.1:8010",
+    "model": "",
+    "queryPrefix": "",
+    "eosSuffix": "<|endoftext|>",
+    "healthUrl": "",
+    "timeoutSec": 60
+  },
+  "reranker": {
+    "mode": "local",
+    "url": "http://127.0.0.1:8004",
+    "model": "",
+    "healthUrl": "",
+    "timeoutSec": 120
+  },
+  "llm": {
+    "url": "http://127.0.0.1:11434/v1/chat/completions",
+    "model": "YOUR_MODEL_NAME",
+    "reasoningEffort": "",
+    "maxTokens": 700
+  }
+}

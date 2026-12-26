@@ -1,0 +1,48 @@
+{
+  "name": "dsh-xike-reflex-memory",
+  "version": "0.1.0",
+  "description": "反射式记忆原型：每条真人新输入自动查记忆网关，命中就注入一条带日期的旧对话；新的真人输入一到，上一轮自动召回被空 system 墓碑遮蔽，模型可见只留最新一条。自带独立设置页（反射式记忆）。",
+  "license": "MIT",
+  "private": false,
+  "type": "module",
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "memory",
+    "reflex"
+  ],
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test/run-all.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-plugins"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  }
+}

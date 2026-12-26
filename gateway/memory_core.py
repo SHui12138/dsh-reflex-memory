@@ -1,0 +1,513 @@
+"""
+Reflex Memory Gateway core.
+Pipeline: BM25 ∥ Embedding recall -> RRF(k=60) -> optional Reranker -> top_n.
+Each external capability can be local or remote independently:
+  - BM25:      XIKE_BM25_MODE=local (in-process) | http (remote BM25 service)
+  - Embedding: XIKE_EMB_MODE=local (bundled service) | api (OpenAI-compatible /embeddings)
+  - Reranker:  XIKE_RER_MODE=local (llama.cpp style /v1/rerank) | api (remote /rerank)
+Any failed optional downstream degrades gracefully; local BM25 remains the fallback.
+"""
+from __future__ import annotations
+import os, sys, json, math, time, urllib.request
+from collections import deque
+from typing import List, Dict, Optional
+from urllib.parse import urlsplit
+import numpy as np
+import faiss
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bm25"))
+from bm25_core import BM25Index, chunk_dialogue, Chunk, tokenize
+from stale_filter import StaleFilter
+
+RRF_K = 60
+
+
+def _load_secret(prefix: str) -> str:
+    """Read API key from <PREFIX>_API_KEY_FILE or <PREFIX>_API_KEY. Never log it."""
+    path = os.environ.get(prefix + "_API_KEY_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return os.environ.get(prefix + "_API_KEY", "").strip()
+
+
+def _origin(url: str) -> str:
+    s = urlsplit(url)
+    return f"{s.scheme}://{s.netloc}" if s.scheme and s.netloc else url.rstrip("/")
+
+
+def _join_api(base: str, suffix: str, default_v1: bool = True) -> str:
+    b = base.rstrip("/")
+    if b.endswith(suffix):
+        return b
+    path = urlsplit(b).path.rstrip("/")
+    if default_v1 and path == "":
+        return b + "/v1" + suffix
+    return b + suffix
+
+
+def _http_json(url: str, payload=None, headers=None, timeout=30):
+    data = None
+    hdrs = {"Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if payload is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _l2(v):
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+class EmbeddingClient:
+    """Embedding backend.
+
+    local: bundled t5_emb_server / compatible local server (default http://127.0.0.1:8010).
+           Legacy mode appends <|endoftext|>; override with XIKE_EMB_EOS_SUFFIX (empty to disable).
+    api:   any OpenAI-compatible /embeddings endpoint; set XIKE_EMB_URL (base incl. /v1 or full URL),
+           XIKE_EMB_MODEL, XIKE_EMB_API_KEY or XIKE_EMB_API_KEY_FILE.
+    Optional: XIKE_EMB_HEALTH_URL, XIKE_EMB_TIMEOUT, XIKE_EMB_QUERY_PREFIX.
+    """
+    def __init__(self, timeout=None):
+        mode = (os.environ.get("XIKE_EMB_MODE") or "local").strip().lower()
+        self.mode = "api" if mode in ("api", "remote", "cloud", "openai") else "local"
+        base = (os.environ.get("XIKE_EMB_URL") or "http://127.0.0.1:8010").strip()
+        self.base = base.rstrip("/")
+        self.url = _join_api(self.base, "/embeddings", default_v1=True)
+        if self.mode == "local":
+            self.health_url = os.environ.get("XIKE_EMB_HEALTH_URL") or (_origin(self.base) + "/health")
+            self.eos_suffix = os.environ.get("XIKE_EMB_EOS_SUFFIX", "<|endoftext|>")
+        else:
+            self.health_url = os.environ.get("XIKE_EMB_HEALTH_URL", "").strip()
+            self.eos_suffix = os.environ.get("XIKE_EMB_EOS_SUFFIX", "")
+        self.model = os.environ.get("XIKE_EMB_MODEL", "").strip()
+        self.api_key = _load_secret("XIKE_EMB")
+        # The bundled local service is Qwen3-Embedding; its query-side instruction prefix is part of retrieval parity.
+        default_prefix = ("Instruct: Retrieve passages that answer the query in Chinese\nQuery: "
+                          if self.mode == "local" else "")
+        self.query_prefix = os.environ.get("XIKE_EMB_QUERY_PREFIX", default_prefix)
+        self.timeout = timeout or float(os.environ.get("XIKE_EMB_TIMEOUT", "60"))
+
+    def _headers(self):
+        return {"Authorization": "Bearer " + self.api_key} if self.api_key else {}
+
+    def healthy(self):
+        if not self.url:
+            return False
+        if not self.health_url:
+            # Remote API: configured is treated as available; actual call errors degrade naturally.
+            return True
+        try:
+            return _http_json(self.health_url, timeout=5).get("status") == "ok"
+        except Exception:
+            return False
+
+    def encode_query(self, text: str) -> np.ndarray:
+        return self.encode([self.query_prefix + text])
+
+    def encode(self, texts: List[str]) -> np.ndarray:
+        payload = {"input": [t + self.eos_suffix for t in texts]}
+        if self.model:
+            payload["model"] = self.model
+        data = _http_json(self.url, payload, self._headers(), self.timeout)
+        items = sorted(data.get("data", []), key=lambda d: d.get("index", 0))
+        vecs = [_l2(d["embedding"]) for d in items]
+        return np.asarray(vecs, dtype="float32")
+
+
+class RerankerClient:
+    """Reranker backend: local llama.cpp /v1/rerank or remote rerank API."""
+    def __init__(self, timeout=None):
+        mode = (os.environ.get("XIKE_RER_MODE") or "local").strip().lower()
+        self.mode = "api" if mode in ("api", "remote", "cloud") else "local"
+        base = (os.environ.get("XIKE_RER_URL") or "http://127.0.0.1:8004").strip()
+        self.base = base.rstrip("/")
+        self.url = _join_api(self.base, "/rerank", default_v1=True)
+        if self.mode == "local":
+            self.health_url = os.environ.get("XIKE_RER_HEALTH_URL") or (_origin(self.base) + "/health")
+        else:
+            self.health_url = os.environ.get("XIKE_RER_HEALTH_URL", "").strip()
+        self.model = os.environ.get("XIKE_RER_MODEL", "").strip()
+        self.api_key = _load_secret("XIKE_RER")
+        self.timeout = timeout or float(os.environ.get("XIKE_RER_TIMEOUT", "120"))
+
+    def _headers(self):
+        return {"Authorization": "Bearer " + self.api_key} if self.api_key else {}
+
+    def healthy(self):
+        if not self.url:
+            return False
+        if not self.health_url:
+            return True
+        try:
+            return _http_json(self.health_url, timeout=5).get("status") == "ok"
+        except Exception:
+            return False
+
+    def rerank(self, query, docs: List[str], batch: int = 8) -> List[float]:
+        scores = [0.0] * len(docs)
+        for start in range(0, len(docs), batch):
+            part = docs[start:start + batch]
+            payload = {"query": query, "documents": part, "top_n": len(part)}
+            if self.model:
+                payload["model"] = self.model
+            data = _http_json(self.url, payload, self._headers(), self.timeout)
+            for pos, it in enumerate(data.get("results", data.get("data", []))):
+                idx = start + it.get("index", pos)
+                if 0 <= idx < len(scores):
+                    scores[idx] = it.get("relevance_score", it.get("score", 0.0))
+        return scores
+
+
+class RemoteBM25:
+    """Client for an optional standalone BM25 HTTP service.
+
+    Protocol (reference implementation: services/bm25_server.py):
+      GET  /health   -> {"status":"ok"}
+      GET  /chunks   -> {"chunks":[{chunk_id,doc_id,date,speaker,text,turn_index},...]}
+      POST /search   -> {"query","top_k","date_filter"} -> {"results":[{chunk_id,...,"score","rank"}]}
+      POST /upsert   -> {"docs":{doc_id:text},"max_chars":400} -> {"added_chunks","total_chunks"}
+    Auth: optional Bearer token from XIKE_BM25_API_KEY / XIKE_BM25_API_KEY_FILE.
+    """
+    def __init__(self, base_url: str, timeout: float = 30):
+        self.base = base_url.rstrip("/")
+        self.timeout = timeout
+        self.api_key = _load_secret("XIKE_BM25")
+        self.chunks: List[Chunk] = []
+        self._reload_chunks()
+
+    def _headers(self):
+        return {"Authorization": "Bearer " + self.api_key} if self.api_key else {}
+
+    def healthy(self):
+        try:
+            return _http_json(self.base + "/health", headers=self._headers(), timeout=5).get("status") == "ok"
+        except Exception:
+            return False
+
+    def _reload_chunks(self):
+        try:
+            data = _http_json(self.base + "/chunks", headers=self._headers(), timeout=self.timeout)
+            items = data.get("chunks", []) if isinstance(data, dict) else data
+            chunks = []
+            for it in items:
+                chunks.append(Chunk(chunk_id=str(it["chunk_id"]), doc_id=str(it.get("doc_id", "")),
+                                    date=str(it.get("date", "")), speaker=str(it.get("speaker", "unknown")),
+                                    text=str(it.get("text", "")), turn_index=int(it.get("turn_index", 0))))
+            self.chunks = chunks
+        except Exception:
+            self.chunks = []
+
+    def search(self, query: str, top_k: int = 10, date_filter: Optional[str] = None) -> List[Dict]:
+        payload = {"query": query, "top_k": top_k}
+        if date_filter:
+            payload["date_filter"] = date_filter
+        data = _http_json(self.base + "/search", payload, self._headers(), self.timeout)
+        return data.get("results", [])
+
+    def add_documents(self, docs: Dict[str, str], max_chars: int = 400):
+        data = _http_json(self.base + "/upsert", {"docs": docs, "max_chars": max_chars}, self._headers(), self.timeout)
+        self._reload_chunks()
+        return int(data.get("added_chunks", 0))
+
+def rrf_fuse(rank_lists: List[List[str]], k=RRF_K) -> List[str]:
+    """Reciprocal Rank Fusion：rank 从 0 起；同分时列表顺序靠前的名次优先。
+
+    score=Σ1/(k+rank[0..])；tie-break 依次比较第 1 个列表名次、第 2 个列表名次。
+    """
+    agg: Dict[str, float] = {}
+    ranks: Dict[str, List[int]] = {}
+    for li, rl in enumerate(rank_lists):
+        for rank, cid in enumerate(rl):
+            agg[cid] = agg.get(cid, 0.0) + 1.0 / (k + rank)
+            r = ranks.setdefault(cid, [999] * len(rank_lists))
+            r[li] = rank
+    order = sorted(ranks.keys(), key=lambda c: (-round(agg[c], 15), tuple(ranks[c])))
+    return order
+
+class MemoryGateway:
+    def __init__(self, kb_dir, enable_embedding=True, enable_reranker=True):
+        self.kb_dir = kb_dir
+        self.enable_embedding = enable_embedding
+        self.enable_reranker = enable_reranker
+        bmode = (os.environ.get("XIKE_BM25_MODE") or "local").strip().lower()
+        if bmode in ("http", "remote", "cloud", "api"):
+            self.bm25_mode = "http"
+            self.bm25 = RemoteBM25(os.environ.get("XIKE_BM25_URL", "http://127.0.0.1:8020"),
+                                   timeout=float(os.environ.get("XIKE_BM25_TIMEOUT", "30")))
+        else:
+            self.bm25_mode = "local"
+            self.bm25 = BM25Index()
+        self.stale = StaleFilter()
+        self.emb = EmbeddingClient()
+        self.rer = RerankerClient()
+        self.faiss_index = None
+        self.faiss_ids: List[str] = []
+        self.chunk_map: Dict[str, Chunk] = {}
+        self.dim = int(os.environ.get("XIKE_EMB_DIM", "1024") or 1024)
+        self.recent = deque(maxlen=200)
+        self.zero_streak = 0
+        self.monitor_path = os.path.join(os.path.dirname(kb_dir), "logs", "search_monitor.jsonl")
+        os.makedirs(kb_dir, exist_ok=True)
+        self._load()
+
+    def _bm25_path(self): return os.path.join(self.kb_dir, "bm25", "index.pkl")
+    def _faiss_path(self): return os.path.join(self.kb_dir, "faiss", "index.bin")
+    def _ids_path(self): return os.path.join(self.kb_dir, "faiss", "ids.json")
+
+    def _load(self):
+        if self.bm25_mode == "local" and os.path.exists(self._bm25_path()):
+            self.bm25.load(self._bm25_path())
+        self.chunk_map = {c.chunk_id: c for c in self.bm25.chunks}
+        if os.path.exists(self._faiss_path()) and os.path.exists(self._ids_path()):
+            self.faiss_index = faiss.read_index(self._faiss_path())
+            self.dim = int(self.faiss_index.d)
+            self.faiss_ids = json.load(open(self._ids_path(), encoding="utf-8"))
+
+    def _save(self):
+        if self.bm25_mode == "local":
+            self.bm25.save(self._bm25_path())
+        if self.faiss_index is not None:
+            os.makedirs(os.path.dirname(self._faiss_path()), exist_ok=True)
+            faiss.write_index(self.faiss_index, self._faiss_path())
+            json.dump(self.faiss_ids, open(self._ids_path(), "w", encoding="utf-8"))
+
+    def reconfigure(self):
+        """Rebuild provider clients from current environment (called after runtime config update)."""
+        bmode = (os.environ.get("XIKE_BM25_MODE") or "local").strip().lower()
+        if bmode in ("http", "remote", "cloud", "api"):
+            self.bm25_mode = "http"
+            self.bm25 = RemoteBM25(os.environ.get("XIKE_BM25_URL", "http://127.0.0.1:8020"),
+                                   timeout=float(os.environ.get("XIKE_BM25_TIMEOUT", "30")))
+        else:
+            self.bm25_mode = "local"
+            idx = BM25Index()
+            if os.path.exists(self._bm25_path()):
+                idx.load(self._bm25_path())
+            self.bm25 = idx
+        self.chunk_map = {c.chunk_id: c for c in self.bm25.chunks}
+        self.emb = EmbeddingClient()
+        self.rer = RerankerClient()
+        return {"bm25_mode": self.bm25_mode, "embedding_mode": self.emb.mode, "reranker_mode": self.rer.mode}
+
+    def upsert(self, docs: Dict[str, str]):
+        n = self.bm25.add_documents(docs)
+        self.chunk_map = {c.chunk_id: c for c in self.bm25.chunks}
+        # 重建向量索引（小库全量重建，简单可靠）
+        if self.enable_embedding and self.emb.healthy() and self.bm25.chunks:
+            texts = [c.text for c in self.bm25.chunks]
+            vecs = self.emb.encode(texts)
+            self.dim = int(vecs.shape[1])
+            self.faiss_index = faiss.IndexFlatIP(self.dim)
+            self.faiss_index.add(vecs)
+            self.faiss_ids = [c.chunk_id for c in self.bm25.chunks]
+        self._save()
+        return {"added_chunks": n, "total_chunks": len(self.bm25.chunks),
+                "vector_indexed": self.faiss_index is not None}
+
+    def _finish(self, out, fmode, applied, why, top_n):
+        """按档位处理：off 不变；shadow 只记录；enforce 过滤+截断。"""
+        if fmode == "off":
+            return out, None
+        base = {"mode": fmode, "applied": bool(applied), "reason": why,
+                "version": self.stale.version, "state": self.stale.state}
+        if not applied:
+            return out, base
+        logp = os.path.join(os.path.dirname(self.kb_dir), "logs", "stale_filter.jsonl")
+        if fmode == "shadow":
+            would = [x["chunk_id"] for x in out if x["chunk_id"] in self.stale.drop]
+            info = {**base, "would_drop": would, "would_drop_count": len(would)}
+            try:
+                os.makedirs(os.path.dirname(logp), exist_ok=True)
+                with open(logp, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": int(time.time()), "mode": "shadow",
+                                        "n": len(would), "ids": would}, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+            return out, info
+        kept, dropped = [], []
+        for x in out:
+            if x["chunk_id"] in self.stale.drop:
+                dropped.append(x["chunk_id"]); continue
+            kept.append(x)
+        kept = kept[:top_n]
+        info = {**base, "dropped": dropped, "dropped_count": len(dropped), "returned": len(kept)}
+        try:
+            os.makedirs(os.path.dirname(logp), exist_ok=True)
+            with open(logp, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": int(time.time()), "mode": "enforce", "n": len(dropped),
+                                    "ids": dropped, "returned": len(kept)}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        return kept, info
+
+    def search(self, query, top_n=10, recall_k=100, fuse_k=60, date_filter=None, recall_k1=None, recall_k2=None, route="both", filter_mode=None, include_stale=False, filter_reason=None):
+        """入口：enforce 时按清单规模扩宽候选；补不满 top_n 时升一档重取（有上限）。"""
+        kw = dict(recall_k=recall_k, fuse_k=fuse_k, date_filter=date_filter,
+                  recall_k1=recall_k1, recall_k2=recall_k2, route=route,
+                  filter_mode=filter_mode, include_stale=include_stale,
+                  filter_reason=filter_reason)
+        fmode = (filter_mode or os.environ.get("XIKE_STALE_FILTER_MODE", "off")).lower()
+        applied = (fmode == "enforce") and bool(self.stale.decide(query, date_filter, include_stale, filter_reason)[0])
+        ndrop = len(self.stale.drop)
+        m0 = min(ndrop, 20)
+        if not applied:
+            margins = [0]
+        else:
+            margins = [m0] if m0 >= 40 else [m0, min(ndrop, 40)]
+        resp = None
+        for i, m in enumerate(margins):
+            resp = self._search_once(query, top_n=top_n, margin=m, **kw)
+            finfo = resp.get("filter") or {}
+            # 只有「真的删了 + 没补满 + 还有下一档」才重取，常态只跑一遍
+            if not (len(resp["results"]) < top_n and finfo.get("dropped_count") and i + 1 < len(margins)):
+                break
+        # 监控只按最终结果记一次（避免重取重复计数）
+        if route not in ("bm25", "emb"):
+            terms = set(tokenize(query))
+            matched = resp.get("matched", 0)
+            if terms:
+                rec = {"t": int(time.time()), "matched": matched, "weak": matched == 0}
+                self.recent.append(rec)
+                self.zero_streak = self.zero_streak + 1 if matched == 0 else 0
+                try:
+                    with open(self.monitor_path, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                except Exception:
+                    pass
+        return resp
+
+    def _search_once(self, query, top_n=10, recall_k=100, fuse_k=60, date_filter=None, recall_k1=None, recall_k2=None, route="both", filter_mode=None, include_stale=False, filter_reason=None, margin=0):
+        k1 = recall_k1 or recall_k
+        k2 = recall_k2 or recall_k
+        fmode = (filter_mode or os.environ.get("XIKE_STALE_FILTER_MODE", "off")).lower()
+        if fmode not in ("off", "shadow", "enforce"):
+            fmode = "off"
+        applied, fwhy = (False, "off") if fmode == "off" else self.stale.decide(query, date_filter, include_stale, filter_reason)
+        margin = max(int(margin or 0), 0)
+
+        if route == "bm25":
+            out = []
+            try:
+                bm = self.bm25.search(query, top_k=top_n + margin, date_filter=date_filter)
+            except Exception:
+                bm = []
+            for r in bm:
+                out.append({"chunk_id": r["chunk_id"], "doc_id": r.get("doc_id", ""), "date": r.get("date", ""),
+                            "speaker": r.get("speaker", "unknown"), "text": r.get("text", "")})
+                if len(out) >= top_n + margin:
+                    break
+            out, finfo = self._finish(out, fmode, applied, fwhy, top_n)
+            terms = set(tokenize(query))
+            matched = sum(1 for x in out if terms and any(t in x["text"] for t in terms))
+            resp = {"results": out, "pipeline": ["bm25"], "degraded": False,
+                    "matched": matched, "weak": bool(terms and matched == 0)}
+            if finfo is not None:
+                resp["filter"] = finfo
+            return resp
+        if route == "emb":
+            out = []
+            if self.faiss_index is not None:
+                try:
+                    qv = self.emb.encode_query(query)
+                    D, I = self.faiss_index.search(qv, top_n + margin)
+                    for i in I[0]:
+                        if i < 0:
+                            continue
+                        c = self.chunk_map.get(self.faiss_ids[i])
+                        if c is None:
+                            continue
+                        out.append({"chunk_id": c.chunk_id, "doc_id": c.doc_id, "date": c.date,
+                                    "speaker": c.speaker, "text": c.text})
+                except Exception:
+                    out = []
+            out, finfo = self._finish(out, fmode, applied, fwhy, top_n)
+            terms = set(tokenize(query))
+            matched = sum(1 for x in out if terms and any(t in x["text"] for t in terms))
+            resp = {"results": out, "pipeline": ["embedding"],
+                    "degraded": bool(self.enable_embedding and self.faiss_index is None),
+                    "matched": matched, "weak": bool(terms and matched == 0)}
+            if finfo is not None:
+                resp["filter"] = finfo
+            return resp
+
+        # 精排关闭时 fuse_k 只决定切多长；小于 top_n 会截短出口，强制抬平
+        fuse_k = max(fuse_k, top_n) + margin
+        mode = []
+        # 1) BM25 召回（保底，永远执行）
+        bm = self.bm25.search(query, top_k=k1 + margin, date_filter=date_filter)
+        bm_ids = [r["chunk_id"] for r in bm]
+        mode.append("bm25")
+        # 2) Embedding 召回（可降级）
+        emb_ids = []
+        if self.enable_embedding and self.faiss_index is not None and self.emb.healthy():
+            try:
+                qv = self.emb.encode_query(query)
+                D, I = self.faiss_index.search(qv, min(k2 + margin, len(self.faiss_ids)))
+                emb_ids = [self.faiss_ids[i] for i in I[0] if i >= 0 and self.faiss_ids[i] in self.chunk_map]
+                if date_filter:
+                    emb_ids = [c for c in emb_ids if self.chunk_map[c].date == date_filter]
+                mode.append("embedding")
+            except Exception:
+                pass
+        # 3) RRF 融合
+        fused = rrf_fuse([bm_ids, emb_ids], k=RRF_K) if emb_ids else bm_ids
+        if emb_ids: mode.append("rrf")
+        cand = fused[:fuse_k]
+        # 4) Reranker 精排（可降级）
+        if self.enable_reranker and cand and self.rer.healthy():
+            try:
+                _feed_k = int(os.environ.get("XIKE_FEED_K", "0") or 0)
+                feed = cand[:(max(_feed_k or top_n, top_n + margin))]  # 默认 feed=top_n；XIKE_FEED_K 可抬到固定宽度
+                docs = [self.chunk_map[c].text for c in feed]
+                scores = self.rer.rerank(query, docs)
+                order = sorted(range(len(feed)), key=lambda i: scores[i], reverse=True)
+                cand = [feed[i] for i in order]
+                mode.append("reranker")
+            except Exception as e:
+                print("[rerank-error]", repr(e), file=sys.stderr)
+        out = []
+        for cid in cand:
+            c = self.chunk_map[cid]
+            out.append({"chunk_id": cid, "doc_id": c.doc_id, "date": c.date,
+                        "speaker": c.speaker, "text": c.text})
+            if len(out) >= top_n + margin:
+                break
+        out, finfo = self._finish(out, fmode, applied, fwhy, top_n)
+        # matched 口径：本轮结果中，正文按分词与查询有交集的条数（不是整串子串匹配）。
+        # weak=true 表示一条都没命中，即检索空转；停用词查询分词为空时不判空转。
+        terms = set(tokenize(query))
+        matched = sum(1 for x in out if terms and any(t in x["text"] for t in terms))
+        resp = {"results": out, "pipeline": mode,
+                "degraded": ((self.enable_embedding and "embedding" not in mode) or
+                             (self.enable_reranker and "reranker" not in mode)),
+                "matched": matched,
+                "weak": bool(terms and matched == 0)}
+        if finfo is not None:
+            resp["filter"] = finfo
+        return resp
+
+    def health(self):
+        n = len(self.recent)
+        zeros = sum(1 for x in self.recent if x["matched"] == 0)
+        bm25_ok = True if self.bm25_mode == "local" else self.bm25.healthy()
+        return {"bm25": bm25_ok, "chunks": len(self.bm25.chunks),
+                "bm25_mode": self.bm25_mode,
+                "embedding": self.enable_embedding and self.emb.healthy(),
+                "embedding_mode": self.emb.mode,
+                "reranker": self.enable_reranker and self.rer.healthy(),
+                "reranker_mode": self.rer.mode,
+                "vector_indexed": self.faiss_index is not None,
+                "monitor": {"recent": n, "zero": zeros,
+                            "zero_rate": round(zeros / n, 3) if n else 0.0,
+                            "zero_streak": self.zero_streak,
+                            "alert": self.zero_streak >= 10},
+                "filter": self.stale.status(os.environ.get("XIKE_STALE_FILTER_MODE", "off").lower())}

@@ -1,0 +1,100 @@
+# Reflex Memory · 反射式记忆
+
+给 DeepSeek Harness（DSH）用的开源反射式记忆：每条真人新输入自动检索旧对话，命中就把带日期的原文片段注入当前上下文；下一条真人输入一到，上一条自动召回被遮蔽，模型可见的上下文里只保留最新一条。附带一个可选的过期事实治理流水线：大模型抽取状态断言、历史取代判官、检索侧过期过滤。
+
+> 状态：v0.1.0，开发中版本。默认只面向本地/可信网络；暴露到公网前请阅读文末「安全与部署」。
+
+## 组成
+
+| 目录 | 作用 |
+|---|---|
+| `plugin/` | DSH 插件 `dsh-xike-reflex-memory`：检索、注入、遮蔽、独立设置页（含后端配置） |
+| `gateway/` | Python FastAPI 记忆网关：BM25 + 向量召回 → RRF 融合 → 可选精排；`/kb/search`、`/kb/upsert`、`/health`、`/config` |
+| `bm25/` | 中文 BM25 索引、切块与分词（jieba + rank_bm25） |
+| `services/t5_emb_server.py` | 可选的本机查询向量服务（HuggingFace CPU，Qwen3-Embedding 示例） |
+| `services/bm25_server.py` | 可选的独立 BM25 HTTP 服务（远端 BM25 模式用） |
+| `extractor/` | 大模型事实抽取：把对话块抽成三类状态断言（JSONL） |
+| `judge/` | 历史断言判官：给新断言找相关旧断言，判取代/重复/冲突/仍有效 |
+| `examples/` | 合成示例数据与环境变量占位模板（不含真实对话） |
+| `scripts/scan-secrets.mjs` | 公开前自检扫描脚本 |
+
+## 三项功能各自可本地或云端
+
+DSH 设置页「反射式记忆」里可以直接改下列后端；也可以直接用环境变量或网关的 `/config` 接口。三项互不绑定，不要求跑在同一台机器。
+
+| 功能 | 本地模式 | 云端/远端模式 |
+|---|---|---|
+| BM25 | `XIKE_BM25_MODE=local`，网关进程内 BM25 | `XIKE_BM25_MODE=http`，`XIKE_BM25_URL=http://host:8020` 调独立服务 |
+| Embedding | `XIKE_EMB_MODE=local`，本机向量服务（默认 `http://127.0.0.1:8010`） | `XIKE_EMB_MODE=api`，任意 OpenAI 兼容 `/embeddings`（base URL、模型、API key） |
+| 精排（可选） | `XIKE_RER_MODE=local`，本机 llama.cpp 风格 `/v1/rerank` | `XIKE_RER_MODE=api`，远端 rerank API |
+| 大模型事实抽取 | 本机 Ollama / llama.cpp / vLLM 的 OpenAI 兼容端点 | 云端 OpenAI 兼容 API |
+
+默认不设任何环境变量时：BM25 local、Embedding local、Reranker local；任一远端/可选下游失败自动降级，BM25 本地兜底仍在。完全不用向量和精排也能只靠 BM25 跑。
+
+## 快速开始
+
+### 1. 网关
+
+```bash
+pip install -r requirements.txt
+export XIKE_TOKEN="替换成你自己的长随机串"
+export XIKE_KB_DIR="./kb"
+python -m uvicorn gateway.app:app --host 127.0.0.1 --port 8000
+```
+
+首次没有索引时可以用 `/kb/upsert` 灌入合成示例（或你自己的脱敏语料）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/kb/upsert \
+  -H "Authorization: Bearer $XIKE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"docs":{"demo-doc":"2026-01-02\n用户: 记忆网关怎么部署？\n助手: 先启动 BM25 服务，再配置 embedding 和精排。\n"}}'
+```
+
+只想要纯本地 BM25：`export XIKE_ENABLE_EMB=0 XIKE_ENABLE_RER=0`。接本机向量服务时先起 `services/t5_emb_server.py`（默认 `http://127.0.0.1:8010`），需要对应本地模型目录；也可以把 `XIKE_EMB_MODE=api` 指到任意 OpenAI 兼容 embedding API。参考配置见 `examples/env.example` 与 `examples/gateway.config.example.json`。
+
+### 2. DSH 插件
+
+把 `plugin/` 作为本地插件装进 DSH profile（`dependencies` 用 `file:` 指向 `plugin/`，并在 `dsh.profile.bundles` 保留 `dsh-xike-reflex-memory`）。网关默认地址 `http://127.0.0.1:18000/kb/search`（可用 `XIKE_MEMORY_ENDPOINT` 或宿主配置覆盖），凭据文件默认 `~/.dsh/memory-gateway/credential.json`，内容 `{"token":"你的 XIKE_TOKEN"}`（可用 `XIKE_MEMORY_CREDENTIAL` 覆盖）。
+
+装好后在 DSH「设置 → 反射式记忆」里可以改：召回条数、召回字数上限、遮蔽开关、超时、最小查询字数、弱结果过滤、调试日志；以及「后端配置」区的 BM25 / Embedding / 精排 / LLM 抽取四段。后端配置保存后经网关 `/config` 热更新，不用重启。
+
+### 3. 离线事实抽取与判官
+
+见 `extractor/README.md`、`judge/README.md`。两者都只要求 OpenAI 兼容 `/chat/completions`，本地/云端均可；用 `examples/env.example` 里的占位变量配置。注意：这两步是离线/异步流水线，不在 DSH 对话热路径里；不跑它们，反射式记忆也能正常检索注入。
+
+## 配置要点
+
+- **DSH 插件**：`topN`（1–60，默认 3）、`maxChars`（200–16000，默认 1600）、`timeoutMs`、`minQueryChars`、`dropWeak`、`debug`、`enabled`、`retireEnabled`。详见 `plugin/README.md`。
+- **网关 `/config`**：GET 返回四段有效配置（`apiKey` 永远为空，只有 `apiKeySet` 标记）；POST 接收嵌套 patch，写入后热重建客户端。API key 单独存到 `gateway.json.secrets.json`（不是普通配置），并尽力做 0600 / Windows `icacls` 当前用户限制；生产仍推荐用 `*_API_KEY_FILE` 或进程环境变量。网关也支持 `*_API_KEY_FILE` 环境变量。
+- **URL 安全**：`/config` 的 URL 字段只接受 `http(s)`，拒绝 URL 内嵌账号密码、拒绝 `169.254.*` 链路本地/元数据地址；可设 `XIKE_CONFIG_URL_ALLOW=host1,host2` 限制允许的主机（带端口则写 `host:port`）。有 Bearer 权限的人能改网关配置，请保护 `XIKE_TOKEN`。
+- **独立 BM25 服务**：`XIKE_BM25_API_KEY`（或 `_FILE`）**必须设置**，否则 `/chunks` `/search` `/upsert` 一律 503；只绑 `127.0.0.1`，不要裸暴露到公网。`/chunks` 会返回全量语料原文。
+- **目录约定**：`services/t5_emb_server.py` 默认从 `XIKE_RUNTIME_DIR` 或仓库根找 `models/Qwen3-Embedding-0.6B`；`scripts/start_*.bat` 是 Windows 参考脚本，假设它们留在 `scripts/` 下，`venv/`、`token.txt`、`models/`、`kb/` 在仓库根（脚本用 `%~dp0..` 定位根目录）；换布局请改路径或环境变量，不要把 `services/t5_emb_server.py` 挪到根目录还照旧启动。
+- **词表与索引**：BM25 的分词专名词典（`PROPER_NOUNS`）与索引必须使用同一份。开源版默认是通用技术词表，可用 `XIKE_BM25_PROPER_NOUNS=词1,词2` 扩展；如果你已有按自定义词表建的索引，请把 `bm25_core.py` 的词表配成同一份或重建索引，否则 doc/query 分词不一致会影响召回。`SPEAKER_RE` 默认只识别通用说话人前缀（用户/助手/user/assistant 等），请按你的数据替换。
+- **`route="bm25"` 单路**：为了同时支持本地/远端 BM25，单路改走统一 `BM25Index.search` / 远端 `/search`；与早期直接 `get_scores` 的排序可能略有不同。默认 `route="both"` 的 BM25∥向量→RRF→精排主链不受影响。
+- **检索口径**（参考实现）：BM25 top20 ∥ 向量 top30 → RRF(k=60，rank 从 0 起，同分按列表先后 tie-break) → 融合窗口 30 → 精排 feed30 → top_n；精排失败退融合序，向量失败只剩 BM25 且 `degraded=true`。
+
+## 过期事实治理（可选）
+
+- `extractor/extract_claims.py`：把对话块抽成 `number_snapshot` / `switch_or_reassign` / `plan_or_deadline` 三类状态断言，带原文引文；断点续跑。
+- `judge/adjudicate_history.mjs`：启发式找候选旧断言，再让 LLM 逐对判 `superseded` / `duplicate` / `conflict` / `unrelated` / `still_current`；保留旧断言的前驱与理由，不删除原文；`plan_or_deadline` 默认只抽不判。
+- `gateway/stale_filter.py`：可选过滤钩子（`off` / `shadow` / `enforce`），按清单 `chunk_id` 跳过并补位；清单缺失/损坏自动退 raw；只对带当前状态词、不带历史/冲突词的查询生效。默认 `off`，需要显式配置 `XIKE_STALE_FILTER_MODE` 和清单路径。
+
+## 安全与部署
+
+- 仓库只含代码、合成示例与脱敏文档，**不含**任何真实对话、日记、索引、模型权重、token、cookie、账号或私网地址。
+- 网关与 BM25 服务默认只应监听 `127.0.0.1`；跨机访问请走自己的隧道/反向代理并加 TLS。`/health` 不需要鉴权，不要把它暴露给不可信网络。
+- 推送前运行 `node scripts/scan-secrets.mjs`，应为 `clean`；再加一遍你自己的真实敏感词清单核对。
+- 模型与第三方库许可见 `THIRD-PARTY.md`。仓库不打包模型权重；`rerank-mini-32m` 的许可尚未确认，本仓库不包含、也不默认推荐该权重，请自行选择许可清晰的 reranker。
+
+## 测试
+
+```bash
+# DSH 插件（Node >= 22，自包含 mock，不请求真实网关）
+cd plugin && node test/run-all.mjs
+```
+
+网关的纯函数/接口测试在 `tests/`，可按 `tests/README.md`（或各文件头部注释）在你自己的环境运行；需要先装好 `requirements.txt` 并启动对应服务。
+
+## 许可证
+
+MIT（见 `LICENSE`；最终以仓库根许可证文件为准）。

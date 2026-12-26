@@ -1,0 +1,13 @@
+# Core gateway dependencies (tested with Python 3.13; versions are the reference environment)
+fastapi>=0.115
+uvicorn>=0.30
+pydantic>=2.0
+numpy>=1.26
+faiss-cpu>=1.8
+jieba>=0.42
+rank-bm25>=0.2.2
+
+# Optional: only for services/t5_emb_server.py (HuggingFace CPU query embedding service)
+# Install separately if you use that bundled service:
+# torch>=2.6
+# transformers>=4.50

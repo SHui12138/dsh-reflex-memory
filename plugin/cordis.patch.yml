@@ -1,0 +1,22 @@
+# dsh-xike-reflex-memory —— DSH bundle patch
+#
+# 字段：id = 插件短名，name = 包名，config = 宿主层默认配置。
+# 配置优先级：内置 DEFAULT_CONFIG ← 这里的宿主 config ← 用户在设置页保存的 config.json。
+# 运行中在设置页保存会写进 $DSH_HOME/xike-reflex-memory/config.json（默认 ~/.dsh/...）。
+# 网关地址与凭据路径只在宿主层配置，设置页不暴露：
+#   endpoint       记忆网关 /kb/search 地址（默认本机 http://127.0.0.1:18000/kb/search）
+#   credentialPath 存 {"token":"..."} 的 JSON 文件路径；默认 ~/.dsh/memory-gateway/credential.json
+# 也可用环境变量 XIKE_MEMORY_ENDPOINT / XIKE_MEMORY_CREDENTIAL 覆盖默认值。
+- insert:
+    - id: xike-reflex-memory
+      name: dsh-xike-reflex-memory
+      config:
+        enabled: true
+        retireEnabled: true
+        endpoint: http://127.0.0.1:18000/kb/search
+        timeoutMs: 2500
+        topN: 3
+        maxChars: 1600
+        minQueryChars: 4
+        dropWeak: true
+        debug: false

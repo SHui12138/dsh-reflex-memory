@@ -1,0 +1,43 @@
+# secrets & local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credential.json
+*credentials*.json
+
+# runtime data & outputs
+data/
+out/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.jsonl.tmp
+
+# gateway runtime config / indexes / local models
+config/
+kb/
+kb_*/
+kb_filters/
+models/
+llama/
+token.txt
+*.dpapi
+
+# test / build caches
+node_modules/
+.tmp-test/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+dist/
+coverage/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
