@@ -4,6 +4,29 @@
 
 ---
 
+## 2026-12-27（日）· 过期过滤前置到 RRF / rerank 之前（pre_rerank）
+
+### Changed
+- `gateway/memory_core.py`：当 `filter_mode="enforce"` 且 `stale.decide()` 判为现行意图时，`_search_once` 分流到新的 `_search_prefilter`：
+  - BM25 与 embedding 两路**各自召回 → 先剔除过期清单块 → 按阶梯补足活候选**：`target = max(K, top_n)`（K 取 `recall_k1`/`recall_k2`，缺省取 `recall_k`）；不足时 `extra = min(ndrop,20) → 40 → 80 → 160 → min(ndrop,200)` 加深刻度；取尽或到顶仍不足就如实返回不足，不回填 stale。
+  - RRF(k=60) 只融合两路剔后的活名单；`feed_width = max(top_n, XIKE_FEED_K, top_n + min(ndrop, 20))`（参考清单 296 条、`top_n=60` 时 80）；精排后取 `top_n`；结果对清单做硬断言，绝不泄漏。
+  - `filter` 审计字段纯新增：`stage="pre_rerank"`、`bm25{target,fetched,deleted,live,extra_steps,extra_used}`、`emb{...}`、`fused_live`、`feed_width`、`rerank_fed`、`returned`、`dropped_count`；原 `mode/applied/reason/version/state` 保留。
+  - 单路 `route="bm25"|"emb"` 同样走前置逻辑（无精排）。
+- 其他路径一行未改：`off` / `shadow` / 历史或冲突绕过 / `date_filter` / `include_stale` / 清单缺失或损坏仍走原路径与旧口径。
+
+### 行为口径与已知偏差
+- **`max(K, top_n)` 地板**：HTTP 默认 `recall_k1=20 / recall_k2=30`，调用方 `top_n=60` 时 20+30 物理上不够，所以 target 至少抬到 `top_n`；`top_n=10` 时仍按 20/30。
+- 与旧后置版相比，不是单挪一行：补货深度（每路补到 target 条活候选）和精排宽度（`top_n=60` 时 80）也一起变了；对照要按「前置 + 动态补货」整体看。
+- LLM 查询扩展（`bm25_query` 字段只作用 BM25 路）是实验分支，未含在本提交。
+
+### Verification（合成用例实测）
+- 两路各自动态补货互不绑定：合成清单把 BM25 头部 30 条标 stale → 补 30（`extra_steps=2`）；embedding 头部 11 条 → 补 20（`extra_steps=1`）；`fused_live=106`、`feed_width=80`、`rerank_fed=80`、返回 60、混入 stale 0。
+- 极端：全库块标 stale → 5 步阶梯到顶 `extra_used=200`、返回 0 条、不泄漏、不报错；单路目标 30 取尽 40 条仍返回 30。
+- 回归（对照旧后置版，逐字节）：`off` 12/12、`shadow` 12/12、历史绕过 12/12、`date_filter` 12/12、`include_stale` 12/12、默认 off 12/12 一致；清单缺失/损坏两边都退 raw。
+- 延迟（同机 117 题、同 `top_n=60`）：旧后置 p50 1508 / p95 3501 / max 3858ms → 前置 1543 / 1807 / 1892ms；尾延迟约减半来自不再「删完不够再按 margin 重跑整条链」。这是**延迟与工程收益**；独立盲评答案层 correct+partial 81→82（基本持平），不是答案质量提升。
+
+---
+
 ## 2026-12-26（二）· runtime_config 安全补丁
 
 ### Security

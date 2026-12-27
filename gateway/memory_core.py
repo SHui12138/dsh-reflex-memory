@@ -386,6 +386,17 @@ class MemoryGateway:
         return resp
 
     def _search_once(self, query, top_n=10, recall_k=100, fuse_k=60, date_filter=None, recall_k1=None, recall_k2=None, route="both", filter_mode=None, include_stale=False, filter_reason=None, margin=0):
+        # ---- 前置过滤分支（仅 enforce 且 decide()==applied）----
+        _fm = (filter_mode or os.environ.get("XIKE_STALE_FILTER_MODE", "off")).lower()
+        if _fm not in ("off", "shadow", "enforce"):
+            _fm = "off"
+        if _fm == "enforce":
+            _ok, _why = self.stale.decide(query, date_filter, include_stale, filter_reason)
+            if _ok:
+                return self._search_prefilter(query, top_n=top_n, date_filter=date_filter,
+                                              k1=(recall_k1 or recall_k), k2=(recall_k2 or recall_k),
+                                              route=route, fwhy=_why)
+
         k1 = recall_k1 or recall_k
         k2 = recall_k2 or recall_k
         fmode = (filter_mode or os.environ.get("XIKE_STALE_FILTER_MODE", "off")).lower()
@@ -493,6 +504,151 @@ class MemoryGateway:
                 "weak": bool(terms and matched == 0)}
         if finfo is not None:
             resp["filter"] = finfo
+        return resp
+
+    # ================= 前置过滤（stale 在 RRF 之前剔除，两路各自动态补足） =================
+    @staticmethod
+    def _row(c):
+        return {"chunk_id": c.chunk_id, "doc_id": c.doc_id, "date": c.date,
+                "speaker": c.speaker, "text": c.text}
+
+    def _ladder(self, target, ndrop):
+        """补取阶梯：target+20 → +40 → +80 → +160，封顶 min(ndrop,200)。"""
+        cap = min(int(ndrop), 200)
+        depths = []
+        for extra in (min(ndrop, 20), 40, 80, 160, cap):
+            e = min(int(extra), cap)
+            d = target + e
+            if not depths or d > depths[-1]:
+                depths.append(d)
+        if depths[-1] < target + cap:
+            depths.append(target + cap)
+        return depths
+
+    def _live_from(self, ranked, target, ladder):
+        """按阶梯走一遍：返回 (live_ids, fetched, deleted, steps, extra_used)。"""
+        live, deleted = [], 0
+        fetched = 0
+        steps = 0
+        for depth in ladder:
+            steps += 1
+            chunk = ranked[fetched:depth]
+            fetched = min(depth, len(ranked))
+            for cid in chunk:
+                if cid in self.stale.drop:
+                    deleted += 1
+                    continue
+                live.append(cid)
+                if len(live) >= target:
+                    return live, fetched, deleted, steps, max(0, fetched - target)
+            if fetched >= len(ranked):
+                break
+        return live, fetched, deleted, steps, max(0, fetched - target)
+
+    def _search_prefilter(self, query, top_n=10, date_filter=None, k1=100, k2=100, route="both", fwhy="apply"):
+        # 目标 K 至少不低于 top_n：否则 K1+K2 < top_n 时物理上不可能凑满（写进报告作为一处偏差）
+        k1 = max(int(k1), int(top_n))
+        k2 = max(int(k2), int(top_n))
+        ndrop = len(self.stale.drop)
+        info = {"mode": "enforce", "applied": True, "reason": fwhy,
+                "version": self.stale.version, "state": self.stale.state,
+                "stage": "pre_rerank"}
+        dropped_all = set()
+
+        if route in ("bm25", "emb"):
+            target = k1 if route == "bm25" else k2
+            ladder = self._ladder(target, ndrop)
+            if route == "bm25":
+                ranked = [r["chunk_id"] for r in
+                          self.bm25.search(query, top_k=min(len(self.bm25.chunks), target + min(ndrop, 200)),
+                                           date_filter=date_filter)]
+            else:
+                ranked = []
+                if self.faiss_index is not None:
+                    try:
+                        qv = self.emb.encode_query(query)
+                        D, I = self.faiss_index.search(qv, min(target + min(ndrop, 200), len(self.faiss_ids)))
+                        ranked = [self.faiss_ids[i] for i in I[0] if i >= 0 and self.faiss_ids[i] in self.chunk_map]
+                        if date_filter:
+                            ranked = [c for c in ranked if self.chunk_map[c].date == date_filter]
+                    except Exception:
+                        ranked = []
+            live, fetched, deleted, steps, extra_used = self._live_from(ranked, target, ladder)
+            out = [self._row(self.chunk_map[c]) for c in live[:top_n]]
+            dropped_all |= (set(ranked[:fetched]) & self.stale.drop)
+            info[route] = {"target": target, "depth": fetched, "fetched": fetched, "deleted": deleted,
+                           "live": len(live), "extra_steps": steps, "extra_used": extra_used}
+            info.update({"dropped": sorted(dropped_all), "dropped_count": len(dropped_all),
+                         "returned": len(out), "rerank_fed": 0})
+            terms = set(tokenize(query))
+            matched = sum(1 for x in out if terms and any(t in x["text"] for t in terms))
+            assert not (self.stale.drop & {r["chunk_id"] for r in out}), "stale leaked in single route"
+            resp = {"results": out, "pipeline": ["bm25"] if route == "bm25" else ["embedding"],
+                    "degraded": False if route == "bm25" else bool(self.enable_embedding and self.faiss_index is None),
+                    "matched": matched, "weak": bool(terms and matched == 0), "filter": info}
+            return resp
+
+        mode = []
+        # 1) BM25：一次评分，按阶梯补
+        ladder1 = self._ladder(k1, ndrop)
+        ladder2 = self._ladder(k2, ndrop)
+        bm_ranked = [r["chunk_id"] for r in
+                     self.bm25.search(query, top_k=min(len(self.bm25.chunks), k1 + min(ndrop, 200)),
+                                      date_filter=date_filter)]
+        bm_live, bm_fetch, bm_del, bm_steps, bm_extra = self._live_from(bm_ranked, k1, ladder1)
+        mode.append("bm25")
+        # 2) Embedding：查询向量只编码一次，FAISS 一次深搜，不再 encode
+        emb_ranked = []
+        if self.enable_embedding and self.faiss_index is not None and self.emb.healthy():
+            try:
+                qv = self.emb.encode_query(query)
+                D, I = self.faiss_index.search(qv, min(k2 + min(ndrop, 200), len(self.faiss_ids)))
+                emb_ranked = [self.faiss_ids[i] for i in I[0] if i >= 0 and self.faiss_ids[i] in self.chunk_map]
+                if date_filter:
+                    emb_ranked = [c for c in emb_ranked if self.chunk_map[c].date == date_filter]
+                mode.append("embedding")
+            except Exception:
+                emb_ranked = []
+        emb_live, emb_fetch, emb_del, emb_steps, emb_extra = self._live_from(emb_ranked, k2, ladder2) if emb_ranked else ([], 0, 0, 0, 0)
+        # 3) RRF：只融合两边剔后的活名单
+        fused = rrf_fuse([bm_live, emb_live], k=RRF_K) if emb_live else list(bm_live)
+        if emb_live:
+            mode.append("rrf")
+        feed_width = max(int(top_n), int(os.environ.get("XIKE_FEED_K", "0") or 0), int(top_n) + min(ndrop, 20))
+        feed = fused[:feed_width]
+        # 4) 精排
+        if self.enable_reranker and feed and self.rer.healthy():
+            try:
+                docs = [self.chunk_map[c].text for c in feed]
+                scores = self.rer.rerank(query, docs)
+                order = sorted(range(len(feed)), key=lambda i: scores[i], reverse=True)
+                feed = [feed[i] for i in order]
+                mode.append("reranker")
+            except Exception as e:
+                print("[rerank-error]", repr(e), file=sys.stderr)
+        out = [self._row(self.chunk_map[c]) for c in feed[:top_n]]
+        leaked = self.stale.drop & {r["chunk_id"] for r in out}
+        if leaked:  # 硬断言：enforce+applied 路径不允许 stale 出现在结果里
+            print("[prefilter-assert] leaked=%d" % len(leaked), file=sys.stderr)
+            out = [r for r in out if r["chunk_id"] not in self.stale.drop]
+        assert not leaked, "stale leaked into prefilter results"
+        dropped_all |= (set(bm_ranked[:bm_fetch]) & self.stale.drop)
+        dropped_all |= (set(emb_ranked[:emb_fetch]) & self.stale.drop)
+        info.update({
+            "bm25": {"target": k1, "depth": bm_fetch, "fetched": bm_fetch, "deleted": bm_del,
+                     "live": len(bm_live), "extra_steps": bm_steps, "extra_used": bm_extra},
+            "emb": {"target": k2, "depth": emb_fetch, "fetched": emb_fetch, "deleted": emb_del,
+                    "live": len(emb_live), "extra_steps": emb_steps, "extra_used": emb_extra},
+            "fused_live": len(fused), "feed_width": feed_width, "rerank_fed": len(feed),
+            "dropped": sorted(dropped_all), "dropped_count": len(dropped_all), "returned": len(out),
+            "dropped_count_note": "两路去重后的 distinct stale 条数（旧的 dropped 数组口径同此）",
+        })
+        terms = set(tokenize(query))
+        matched = sum(1 for x in out if terms and any(t in x["text"] for t in terms))
+        resp = {"results": out, "pipeline": mode,
+                "degraded": ((self.enable_embedding and "embedding" not in mode) or
+                             (self.enable_reranker and "reranker" not in mode)),
+                "matched": matched, "weak": bool(terms and matched == 0), "filter": info}
         return resp
 
     def health(self):

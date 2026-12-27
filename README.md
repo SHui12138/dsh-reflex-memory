@@ -72,12 +72,13 @@ curl -s -X POST http://127.0.0.1:8000/kb/upsert \
 - **词表与索引**：BM25 的分词专名词典（`PROPER_NOUNS`）与索引必须使用同一份。开源版默认是通用技术词表，可用 `XIKE_BM25_PROPER_NOUNS=词1,词2` 扩展；如果你已有按自定义词表建的索引，请把 `bm25_core.py` 的词表配成同一份或重建索引，否则 doc/query 分词不一致会影响召回。`SPEAKER_RE` 默认只识别通用说话人前缀（用户/助手/user/assistant 等），请按你的数据替换。
 - **`route="bm25"` 单路**：为了同时支持本地/远端 BM25，单路改走统一 `BM25Index.search` / 远端 `/search`；与早期直接 `get_scores` 的排序可能略有不同。默认 `route="both"` 的 BM25∥向量→RRF→精排主链不受影响。
 - **检索口径**（参考实现）：BM25 top20 ∥ 向量 top30 → RRF(k=60，rank 从 0 起，同分按列表先后 tie-break) → 融合窗口 30 → 精排 feed30 → top_n；精排失败退融合序，向量失败只剩 BM25 且 `degraded=true`。
+- **过期过滤生效时（`enforce` + 现行意图，2026-12-27 起前置）**：不再等精排后再剔。BM25 与向量两路各自先召回、剔除清单内块、按阶梯补足活候选：`target = max(K, top_n)`（K 取 `recall_k1` / `recall_k2`，未传时取 `recall_k`），不够就按 `extra = 20 → 40 → 80 → 160 → min(ndrop, 200)` 加深刻度；取尽或到顶仍不足就如实返回不足，**绝不回填过期块**。随后 RRF(k=60) 只融合两路剔后的活名单，`feed_width = max(top_n, XIKE_FEED_K, top_n + min(ndrop, 20))`，精排后取 `top_n`，并对清单做硬断言。响应里的 `filter.stage="pre_rerank"`，另有 `bm25/emb{target,fetched,deleted,live,extra_steps,extra_used}`、`fused_live`、`feed_width`、`rerank_fed`、`dropped_count`、`returned` 等审计字段。`off` / `shadow` / 历史或冲突绕过 / `date_filter` / `include_stale` / 清单缺失或损坏仍走原路径与旧口径。
 
 ## 过期事实治理（可选）
 
 - `extractor/extract_claims.py`：把对话块抽成 `number_snapshot` / `switch_or_reassign` / `plan_or_deadline` 三类状态断言，带原文引文；断点续跑。
 - `judge/adjudicate_history.mjs`：启发式找候选旧断言，再让 LLM 逐对判 `superseded` / `duplicate` / `conflict` / `unrelated` / `still_current`；保留旧断言的前驱与理由，不删除原文；`plan_or_deadline` 默认只抽不判。
-- `gateway/stale_filter.py`：可选过滤钩子（`off` / `shadow` / `enforce`），按清单 `chunk_id` 跳过并补位；清单缺失/损坏自动退 raw；只对带当前状态词、不带历史/冲突词的查询生效。默认 `off`，需要显式配置 `XIKE_STALE_FILTER_MODE` 和清单路径。
+- `gateway/stale_filter.py`：可选过滤钩子（`off` / `shadow` / `enforce`）。`enforce` 且查询是现行意图时，过滤发生在 **RRF 与精排之前（pre_rerank）**：BM25 与向量两路各自剔掉清单块并动态补足活候选（`target=max(K, top_n)`，阶梯补货封顶 `min(ndrop,200)`），RRF 只融合活名单，精排后取 `top_n`；清单缺失/损坏自动退 raw；只对带当前状态词、不带历史/冲突词的查询生效。`shadow` 只记录 `would_drop` 不改结果；`off` 原样。默认 `off`，需要显式配置 `XIKE_STALE_FILTER_MODE` 和清单路径。更细的口径见上面「检索口径」条。
 
 ## 安全与部署
 
