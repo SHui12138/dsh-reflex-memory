@@ -2,6 +2,7 @@
 // 浏览器不直接持有网关 token；这里只从宿主层 credentialPath 读 token，不写日志、不回传。
 import { readToken } from './gateway.mjs'
 import { readRequestBody } from './settings-http.mjs'
+import { resolveGatewayTarget } from './config.mjs'
 
 export const BACKEND_CONFIG_ROUTE_PATH = '/dsh-xike-reflex-memory/backends'
 
@@ -33,9 +34,10 @@ export function gatewayConfigUrl(endpoint) {
 }
 
 async function callGateway({ cfg, fetchImpl, method, bodyText, timeoutMs = 10000 }) {
-  const url = gatewayConfigUrl(cfg?.endpoint)
+  const target = resolveGatewayTarget(cfg)
+  const url = gatewayConfigUrl(target.endpoint)
   if (!url) return { ok: false, error: '网关地址无效（endpoint 必须是 http/https URL）', http: 0 }
-  const token = readToken(cfg?.credentialPath)
+  const token = readToken(target.credentialPath)
   if (!token) return { ok: false, error: '读不到网关凭据文件里的 token', http: 0 }
   const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch
   if (typeof doFetch !== 'function') return { ok: false, error: '当前运行环境没有 fetch', http: 0 }
@@ -73,7 +75,7 @@ export function makeBackendConfigHandler({ getConfig, fetchImpl } = {}) {
       if (method === 'GET') {
         const r = await callGateway({ cfg, fetchImpl, method: 'GET', bodyText: null })
         if (!r.ok) return sendJson(res, 502, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, config: r.data.config, gateway: gatewayConfigUrl(cfg?.endpoint) })
+        return sendJson(res, 200, { ok: true, config: r.data.config, gateway: gatewayConfigUrl(resolveGatewayTarget(cfg).endpoint) })
       }
       if (method === 'POST') {
         const body = await readRequestBody(req)
@@ -83,7 +85,7 @@ export function makeBackendConfigHandler({ getConfig, fetchImpl } = {}) {
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' })
         const r = await callGateway({ cfg, fetchImpl, method: 'POST', bodyText: JSON.stringify(patch) })
         if (!r.ok) return sendJson(res, r.http === 400 ? 400 : 502, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, config: r.data.config, modes: r.data.modes || null, gateway: gatewayConfigUrl(cfg?.endpoint) })
+        return sendJson(res, 200, { ok: true, config: r.data.config, modes: r.data.modes || null, gateway: gatewayConfigUrl(resolveGatewayTarget(cfg).endpoint) })
       }
       return sendJson(res, 405, { ok: false, error: '只支持 GET / POST' })
     } catch {

@@ -16,6 +16,7 @@
 | `extractor/` | 大模型事实抽取：把对话块抽成三类状态断言（JSONL） |
 | `judge/` | 历史断言判官：给新断言找相关旧断言，判取代/重复/冲突/仍有效 |
 | `examples/` | 合成示例数据与环境变量占位模板（不含真实对话） |
+| `scripts/migrate_to_sqlite.py`、`scripts/verify_sqlite_store.py`、`scripts/sqlite_schema.sql` | 把块原文/元数据/向量迁入 SQLite 主库、迁移后逐块逐向量校验、表结构 |
 | `scripts/scan-secrets.mjs` | 公开前自检扫描脚本 |
 
 ## 三项功能各自可本地或云端
@@ -52,19 +53,37 @@ curl -s -X POST http://127.0.0.1:8000/kb/upsert \
 
 只想要纯本地 BM25：`export XIKE_ENABLE_EMB=0 XIKE_ENABLE_RER=0`。接本机向量服务时先起 `services/t5_emb_server.py`（默认 `http://127.0.0.1:8010`），需要对应本地模型目录；也可以把 `XIKE_EMB_MODE=api` 指到任意 OpenAI 兼容 embedding API。参考配置见 `examples/env.example` 与 `examples/gateway.config.example.json`。
 
-### 2. DSH 插件
+### 2. SQLite 主库（可选；推荐单机，或已有 pickle 索引的迁移）
+
+网关默认仍用三件套（`kb/bm25/index.pkl`、`kb/faiss/index.bin`、`kb/faiss/ids.json`）。想把块原文、元数据与向量收进一个本地 SQLite 主库，先用迁移脚本把三件套导进去，再打开存储开关：
+
+```bash
+python scripts/migrate_to_sqlite.py --kb ./kb --db ./kb/memory.sqlite3 [--stale ./kb_filters/stale-v1.json]
+python scripts/verify_sqlite_store.py --db ./kb/memory.sqlite3 --kb ./kb    # 逐块字段 + 逐条向量 + 计数/顺序/维度；必须 pass=true
+export XIKE_MEMORY_STORE=sqlite        # 默认 pickle；回滚＝删掉这行/改回 pickle 重启
+# 可选 XIKE_SQLITE_PATH，缺省 <XIKE_KB_DIR>/memory.sqlite3
+```
+
+- 表结构见 `scripts/sqlite_schema.sql`：`chunks`（chunk_id / doc_id / date / speaker / text / turn_index / part_index / n_chars / content_sha256）、`chunk_vectors`（float32 BLOB，`ord` 对齐 FAISS 行号）、`meta`、`stale_lists`/`stale_entries`（过期过滤清单快照）、`claims`/`supersede_edges`/`claim_spans`（判官事实层与证据位置表，默认空表、`quality='silver'`）。
+- sqlite 模式启动时从库读 `chunks`，用同一 `bm25_core` 口径建内存 BM25；从 BLOB 还原 float32 建 `IndexFlatIP`；**检索口径与 pickle 模式一致**。启动做 `PRAGMA integrity_check`，`/health` 多 `store: "sqlite"` 与 `store_info`（`counts_match`、`loaded_rows`、`vec_dim`、`load_sec`）。
+- **sqlite 模式当前是只读主库**：`/kb/upsert` 返回 `{"skipped": true, "reason": "sqlite_store_readonly"}`，`_save` 变成空操作，不写旧三件套；在线增量写入留待后续版本（先走后三件套 `/kb/upsert` + 再迁移，或等下一轮）。旧三件套原样保留，用于迁移与回滚，不参与 sqlite 模式读取。
+- 过期过滤（`stale_filter.py` 与 `_search_prefilter`）在 sqlite 模式下不变：仍读 `XIKE_STALE_FILTER_PATH` 指向的 JSON 清单热加载。
+- 参考实测（约 6.6k 块 / 1,024 维）：迁移约 8.4 秒，库约 38MB；与 pickle 模式 12 条固定 query 逐字节一致，进程 RSS 约 +6MB，冷启动总起约 +1.6 秒（载入阶段只差约 0.2 秒）。
+
+### 3. DSH 插件
 
 把 `plugin/` 作为本地插件装进 DSH profile（`dependencies` 用 `file:` 指向 `plugin/`，并在 `dsh.profile.bundles` 保留 `dsh-xike-reflex-memory`）。网关默认地址 `http://127.0.0.1:18000/kb/search`（可用 `XIKE_MEMORY_ENDPOINT` 或宿主配置覆盖），凭据文件默认 `~/.dsh/memory-gateway/credential.json`，内容 `{"token":"你的 XIKE_TOKEN"}`（可用 `XIKE_MEMORY_CREDENTIAL` 覆盖）。
 
-装好后在 DSH「设置 → 反射式记忆」里可以改：召回条数、召回字数上限、遮蔽开关、超时、最小查询字数、弱结果过滤、调试日志；以及「后端配置」区的 BM25 / Embedding / 精排 / LLM 抽取四段。后端配置保存后经网关 `/config` 热更新，不用重启。
+装好后在 DSH「设置 → 反射式记忆」里可以改：召回条数、召回字数上限、遮蔽开关、超时、最小查询字数、弱结果过滤、调试日志；**「SQLite 位置」开关**（`storageLocation`）：`local`＝网关与其 SQLite 主库都跑在这台机器上（默认，单机最省心）；`remote`＝网关和 SQLite 在另一台机器，在 `remoteUrl` 填那台机器暴露的 `/kb/search` 地址（`http://` 或 `https://`），凭据仍读本机 `credentialPath`。远程是走对方的 HTTP 网关，不会跨机去打开 SQLite 文件（WAL 不适合网络共享）；这正是「DSH 在一台、记忆网关在另一台」的部署方式；以及「后端配置」区的 BM25 / Embedding / 精排 / LLM 抽取四段。后端配置保存后经网关 `/config` 热更新，不用重启。
 
-### 3. 离线事实抽取与判官
+### 4. 离线事实抽取与判官
 
 见 `extractor/README.md`、`judge/README.md`。两者都只要求 OpenAI 兼容 `/chat/completions`，本地/云端均可；用 `examples/env.example` 里的占位变量配置。注意：这两步是离线/异步流水线，不在 DSH 对话热路径里；不跑它们，反射式记忆也能正常检索注入。
 
 ## 配置要点
 
-- **DSH 插件**：`topN`（1–60，默认 3）、`maxChars`（200–16000，默认 1600）、`timeoutMs`、`minQueryChars`、`dropWeak`、`debug`、`enabled`、`retireEnabled`。详见 `plugin/README.md`。
+- **DSH 插件**：`topN`（1–60，默认 3）、`maxChars`（200–16000，默认 1600）、`timeoutMs`、`minQueryChars`、`dropWeak`、`debug`、`enabled`、`retireEnabled`、`storageLocation`（`local` / `remote`）、`remoteUrl`。详见 `plugin/README.md`。
+- **网关存储**：`XIKE_MEMORY_STORE`（`pickle` 默认 / `sqlite`）、`XIKE_SQLITE_PATH`（缺省 `<XIKE_KB_DIR>/memory.sqlite3`）。sqlite 模式当前只读，详细见上面「SQLite 主库」。
 - **网关 `/config`**：GET 返回四段有效配置（`apiKey` 永远为空，只有 `apiKeySet` 标记）；POST 接收嵌套 patch，写入后热重建客户端。API key 单独存到 `gateway.json.secrets.json`（不是普通配置），并尽力做 0600 / Windows `icacls` 当前用户限制；生产仍推荐用 `*_API_KEY_FILE` 或进程环境变量。网关也支持 `*_API_KEY_FILE` 环境变量。
 - **URL 安全**：`/config` 的 URL 字段只接受 `http(s)`，拒绝 URL 内嵌账号密码、拒绝 `169.254.*` 链路本地/元数据地址；可设 `XIKE_CONFIG_URL_ALLOW=host1,host2` 限制允许的主机（带端口则写 `host:port`）。有 Bearer 权限的人能改网关配置，请保护 `XIKE_TOKEN`。
 - **独立 BM25 服务**：`XIKE_BM25_API_KEY`（或 `_FILE`）**必须设置**，否则 `/chunks` `/search` `/upsert` 一律 503；只绑 `127.0.0.1`，不要裸暴露到公网。`/chunks` 会返回全量语料原文。

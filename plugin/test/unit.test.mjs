@@ -7,7 +7,7 @@ import { writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync } from 
 import { buildQuery, cleanText, stripChannelWrappers, textBlocksOf } from '../lib/query.mjs'
 import { readToken, searchGateway } from '../lib/gateway.mjs'
 import { renderRecall, renderItem, escapeXmlText, escapeXmlAttr } from '../lib/render.mjs'
-import { DEFAULT_CONFIG, clampValue, sanitizeConfig, loadConfig, createConfigStore, writeConfigAtomic, LIMITS } from '../lib/config.mjs'
+import { DEFAULT_CONFIG, clampValue, sanitizeConfig, loadConfig, createConfigStore, writeConfigAtomic, LIMITS, resolveGatewayTarget } from '../lib/config.mjs'
 import { RECALL_HEADER, MAX_QUERY_CHARS, KIND } from '../lib/constants.mjs'
 import { makeTempState, cleanupDir } from './helpers/env.mjs'
 import { makeFetch, jsonRes, okJson, gatewayResults, hangingFetch, delayFetch, FAKE_TOKEN, QUERY_TEXT, RECALL_TEXTS } from './helpers/harness.mjs'
@@ -350,4 +350,42 @@ test('config: 默认值 / 宿主层 ← 文件层覆盖 / 坏 JSON 回退 / 原�
   assert.equal(JSON.parse(readFileSync(direct, 'utf8')).topN, 2)
   assert.equal(existsSync(direct + '.tmp'), false)
   mkdirSync(join(dir, 'x'), { recursive: true })
+}))
+
+test('storageLocation / remoteUrl：本地默认，远程走 remoteUrl；凭据路径不变', withTemp('storage-loc', async (dir) => {
+  assert.equal(DEFAULT_CONFIG.storageLocation, 'local')
+  assert.equal(DEFAULT_CONFIG.remoteUrl, '')
+  assert.deepEqual(clampValue('storageLocation', 'remote'), { ok: true, value: 'remote' })
+  assert.deepEqual(clampValue('storageLocation', 'local'), { ok: true, value: 'local' })
+  assert.deepEqual(clampValue('storageLocation', 'elsewhere'), { ok: false })
+  assert.deepEqual(clampValue('remoteUrl', ''), { ok: true, value: '' })
+  assert.deepEqual(clampValue('remoteUrl', 'http://memory.example.com:18000/kb/search'), { ok: true, value: 'http://memory.example.com:18000/kb/search' })
+  assert.deepEqual(clampValue('remoteUrl', 'ftp://x'), { ok: false })
+
+  const cred = join(dir, 'credential.json')
+  writeFileSync(cred, JSON.stringify({ token: FAKE_TOKEN }), 'utf8')
+  const local = resolveGatewayTarget({ ...DEFAULT_CONFIG, credentialPath: cred })
+  assert.equal(local.mode, 'local')
+  assert.equal(local.endpoint, DEFAULT_CONFIG.endpoint)
+  assert.equal(local.credentialPath, cred)
+
+  const remoteCfg = { ...DEFAULT_CONFIG, credentialPath: cred, storageLocation: 'remote', remoteUrl: 'https://mem.example.com/kb/search', topN: 4, timeoutMs: 1000 }
+  const r = resolveGatewayTarget(remoteCfg)
+  assert.equal(r.mode, 'remote'); assert.equal(r.endpoint, 'https://mem.example.com/kb/search'); assert.equal(r.credentialPath, cred)
+  const fetchImpl = makeFetch(() => jsonRes(okJson(3)))
+  const out = await searchGateway({ cfg: remoteCfg, query: QUERY_TEXT, fetchImpl })
+  assert.equal(out.hit, true)
+  assert.equal(fetchImpl.calls[0].url, 'https://mem.example.com/kb/search')
+  assert.equal(fetchImpl.calls[0].headers.Authorization, 'Bearer ' + FAKE_TOKEN)
+
+  // remote 但没填 remoteUrl → 退回宿主层 endpoint（不崩）
+  const fallback = resolveGatewayTarget({ ...remoteCfg, remoteUrl: '' })
+  assert.equal(fallback.endpoint, DEFAULT_CONFIG.endpoint)
+  // 配置文件层保存/读回新键
+  const configPath = join(dir, 'config.json')
+  const store = createConfigStore({ configPath })
+  store.patch({ storageLocation: 'remote', remoteUrl: 'https://mem.example.com/kb/search' })
+  const again = loadConfig({ configPath })
+  assert.equal(again.cfg.storageLocation, 'remote')
+  assert.equal(again.cfg.remoteUrl, 'https://mem.example.com/kb/search')
 }))

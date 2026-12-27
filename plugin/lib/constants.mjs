@@ -20,7 +20,11 @@ export const RETIRE_MAX_ATTEMPTS = 3
 /** 设置页路由路径（GET 读 / POST 保存）。 */
 export const CONFIG_ROUTE_PATH = '/dsh-xike-reflex-memory/config'
 
-/** 设置页里允许查看和修改的键（凭据路径 / endpoint 不暴露给浏览器）。 */
+/**
+ * 设置页里允许查看和修改的键。
+ * 宿主层的 endpoint / credentialPath 不暴露给浏览器；用户可选的只有「SQLite 位置」开关
+ * （storageLocation: local | remote）和远程网关地址（remoteUrl）。
+ */
 export const EDITABLE_KEYS = Object.freeze([
   'enabled',
   'retireEnabled',
@@ -30,4 +34,6 @@ export const EDITABLE_KEYS = Object.freeze([
   'minQueryChars',
   'dropWeak',
   'debug',
+  'storageLocation',
+  'remoteUrl',
 ])

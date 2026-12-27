@@ -236,6 +236,9 @@ def rrf_fuse(rank_lists: List[List[str]], k=RRF_K) -> List[str]:
 class MemoryGateway:
     def __init__(self, kb_dir, enable_embedding=True, enable_reranker=True):
         self.kb_dir = kb_dir
+        self.store = (os.environ.get("XIKE_MEMORY_STORE", "pickle") or "pickle").strip().lower()
+        self.sqlite_path = os.environ.get("XIKE_SQLITE_PATH", "") or os.path.join(kb_dir, "memory.sqlite3")
+        self.store_info = {}
         self.enable_embedding = enable_embedding
         self.enable_reranker = enable_reranker
         bmode = (os.environ.get("XIKE_BM25_MODE") or "local").strip().lower()
@@ -264,6 +267,8 @@ class MemoryGateway:
     def _ids_path(self): return os.path.join(self.kb_dir, "faiss", "ids.json")
 
     def _load(self):
+        if self.store == "sqlite":
+            return self._load_from_sqlite()
         if self.bm25_mode == "local" and os.path.exists(self._bm25_path()):
             self.bm25.load(self._bm25_path())
         self.chunk_map = {c.chunk_id: c for c in self.bm25.chunks}
@@ -272,7 +277,60 @@ class MemoryGateway:
             self.dim = int(self.faiss_index.d)
             self.faiss_ids = json.load(open(self._ids_path(), encoding="utf-8"))
 
+    def _load_from_sqlite(self):
+        """从 SQLite 主库载入：chunks → 现口径建 BM25；BLOB → float32 → IndexFlatIP。"""
+        import sqlite3
+        import numpy as np
+        t0 = time.time()
+        con = sqlite3.connect(self.sqlite_path)
+        try:
+            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("PRAGMA query_only=1")
+            integ = con.execute("PRAGMA integrity_check").fetchone()[0]
+            if integ != "ok":
+                raise RuntimeError("sqlite integrity_check failed: %s" % integ)
+            meta = {k: v for k, v in con.execute("SELECT key, value FROM meta")}
+            rows = con.execute(
+                "SELECT c.chunk_id, c.doc_id, c.date, c.speaker, c.text, c.turn_index, v.vec, v.ord "
+                "FROM chunks c JOIN chunk_vectors v ON v.chunk_id = c.chunk_id ORDER BY v.ord").fetchall()
+        finally:
+            con.close()
+        chunks, vecs, ids = [], [], []
+        for cid, doc, date, spk, text, turn, blob, ordv in rows:
+            chunks.append(Chunk(chunk_id=cid, doc_id=doc, date=date or "", speaker=spk or "unknown",
+                                text=text, turn_index=int(turn or 0)))
+            ids.append(cid)
+            vecs.append(np.frombuffer(blob, dtype="float32"))
+        if not chunks:
+            raise RuntimeError("sqlite store empty: %s" % self.sqlite_path)
+        dim = int(len(vecs[0]))
+        self.dim = dim
+        self.bm25 = BM25Index()
+        self.bm25.build(chunks)
+        self.chunk_map = {c.chunk_id: c for c in chunks}
+        M = np.vstack(vecs).astype("float32")
+        self.faiss_index = faiss.IndexFlatIP(dim)
+        self.faiss_index.add(np.ascontiguousarray(M))
+        self.faiss_ids = ids
+        self.store_info = {
+            "integrity": "ok",
+            "meta_chunks": int(meta.get("chunks", 0) or 0),
+            "meta_vectors": int(meta.get("vectors", 0) or 0),
+            "meta_faiss_ntotal": int(meta.get("faiss_ntotal", 0) or 0),
+            "meta_docs": int(meta.get("docs", 0) or 0),
+            "generation": meta.get("generation"),
+            "created_at_meta": meta.get("created_at"),
+            "stale_version": meta.get("stale_version"),
+            "vec_dim": dim, "loaded_rows": len(rows),
+            "counts_match": (int(meta.get("chunks", 0)) == len(rows) == int(meta.get("vectors", 0))
+                             == int(meta.get("faiss_ntotal", 0))),
+            "load_sec": round(time.time() - t0, 2),
+        }
+
     def _save(self):
+        if self.store == "sqlite":
+            # SQLite 是唯一真相源；本轮不做在线写，避免出现"内存改了但库里没改"
+            return
         if self.bm25_mode == "local":
             self.bm25.save(self._bm25_path())
         if self.faiss_index is not None:
@@ -299,6 +357,9 @@ class MemoryGateway:
         return {"bm25_mode": self.bm25_mode, "embedding_mode": self.emb.mode, "reranker_mode": self.rer.mode}
 
     def upsert(self, docs: Dict[str, str]):
+        if self.store == "sqlite":
+            return {"skipped": True, "reason": "sqlite_store_readonly",
+                    "note": "本轮只读；增量/替换走离线迁移脚本，不在线写库"}
         n = self.bm25.add_documents(docs)
         self.chunk_map = {c.chunk_id: c for c in self.bm25.chunks}
         # 重建向量索引（小库全量重建，简单可靠）
@@ -656,6 +717,7 @@ class MemoryGateway:
         zeros = sum(1 for x in self.recent if x["matched"] == 0)
         bm25_ok = True if self.bm25_mode == "local" else self.bm25.healthy()
         return {"bm25": bm25_ok, "chunks": len(self.bm25.chunks),
+                "store": self.store, "store_info": self.store_info,
                 "bm25_mode": self.bm25_mode,
                 "embedding": self.enable_embedding and self.emb.healthy(),
                 "embedding_mode": self.emb.mode,

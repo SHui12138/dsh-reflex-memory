@@ -27,6 +27,10 @@ DeepSeek Harness (DSH) 的反射式记忆插件：每条真人新输入自动查
 | `minQueryChars` | `4` | 2–20，太短的消息不查网关（旧召回仍退） |
 | `dropWeak` | `true` | 网关标 `weak` 或 `matched=0` 时当没命中 |
 | `debug` | `false` | 只影响日志详细度；不记 token、查询原文、召回正文 |
+| `storageLocation` | `local` | **SQLite 位置开关**：`local` = 记忆网关和它的 SQLite 主库都在这台机器上（单机默认）；`remote` = 网关与 SQLite 在另一台机器，插件经 HTTP 访问它 |
+| `remoteUrl` | 空 | `remote` 时填远程网关的 `/kb/search` 完整 URL（`http`/`https`）；空则退回宿主层 `endpoint`。凭据仍读 `credentialPath` |
+
+> 远程是「网关和它本机的 SQLite 在另一台机器」，不是跨机打开 SQLite 文件（WAL 不适合网络共享）。`storageLocation=local` 时 `remoteUrl` 被忽略，走宿主层 `endpoint`。
 
 宿主层还接受两个不暴露给浏览器的键：
 
@@ -37,7 +41,7 @@ DeepSeek Harness (DSH) 的反射式记忆插件：每条真人新输入自动查
 
 ## 设置页
 
-第一屏：召回条数 `topN`、召回字数上限 `maxChars`、遮蔽开关 `retireEnabled`；顶部显示「最近一次召回」状态（时间、turn/step、耗时、命中条数、装入块数/字数、退旧结果、原因）。高级区：总开关、超时预算、最小查询字数、过滤弱结果、调试日志。保存后立即热生效，不需要重启。
+第一屏：召回条数 `topN`、召回字数上限 `maxChars`、遮蔽开关 `retireEnabled`；下面一张「SQLite 位置」卡：选本地还是远程，选远程时填远程记忆网关地址；顶部显示「最近一次召回」状态（时间、turn/step、耗时、命中条数、装入块数/字数、退旧结果、原因）。高级区：总开关、超时预算、最小查询字数、过滤弱结果、调试日志。保存后立即热生效，不需要重启。
 
 下方「后端配置（经网关热更新）」区把设置页的读取/保存经插件路由 `/dsh-xike-reflex-memory/backends` 转发到记忆网关的 `GET/POST /config`：BM25（local/http、服务地址、超时、key）、Embedding（local/api、地址、模型、查询前缀、EOS 尾缀、健康检查、超时、key）、精排 Reranker（local/api、地址、模型、超时、key）、LLM 事实抽取（OpenAI 兼容地址、模型、reasoning_effort、max_tokens、key）。API key 只写不读，留空表示不改；保存后网关热重建客户端。旧网关没有 `/config` 时这一区会提示升级，不影响上面的插件设置与正常检索。
 

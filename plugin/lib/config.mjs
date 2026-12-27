@@ -23,6 +23,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   minQueryChars: 4,
   dropWeak: true,
   debug: false,
+  // SQLite 位置：local = 记忆网关和它的 SQLite 主库都在这台机器（开源单机默认）；
+  // remote = 网关与 SQLite 在另一台机器，remoteUrl 填那台机器暴露的 /kb/search 地址。
+  storageLocation: 'local',
+  remoteUrl: '',
 })
 
 /** 数值键的合法区间（闭区间，取整）。 */
@@ -63,6 +67,16 @@ export function clampValue(key, raw) {
     if (n > max) n = max
     return { ok: true, value: n }
   }
+  if (key === 'storageLocation') {
+    return raw === 'local' || raw === 'remote' ? { ok: true, value: raw } : { ok: false }
+  }
+  if (key === 'remoteUrl') {
+    if (typeof raw !== 'string') return { ok: false }
+    const s = raw.trim()
+    if (!s) return { ok: true, value: '' }
+    if (!/^https?:\/\//i.test(s)) return { ok: false }
+    return { ok: true, value: s }
+  }
   if (STRING_KEYS.has(key)) {
     if (typeof raw !== 'string') return { ok: false }
     const s = raw.trim()
@@ -71,6 +85,23 @@ export function clampValue(key, raw) {
     return { ok: true, value: s }
   }
   return { ok: false }
+}
+
+/**
+ * 解析实际要访问的网关。
+ * - local（默认）：用宿主层给的 endpoint（默认本机回环）与 credentialPath。
+ * - remote 且填了 remoteUrl：改用远程网关地址；凭据仍读 credentialPath。
+ * 注意：远程指「网关与它的 SQLite 在另一台机器」，插件经 HTTP 访问它，不会跨机打开 SQLite 文件。
+ */
+export function resolveGatewayTarget(cfg = {}) {
+  const c = cfg || {}
+  const remote = c.storageLocation === 'remote'
+  const remoteUrl = typeof c.remoteUrl === 'string' ? c.remoteUrl.trim() : ''
+  return {
+    mode: remote ? 'remote' : 'local',
+    endpoint: (remote && remoteUrl) ? remoteUrl : c.endpoint,
+    credentialPath: c.credentialPath,
+  }
 }
 
 /**

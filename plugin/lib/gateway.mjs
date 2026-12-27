@@ -2,6 +2,7 @@
 // 所有异常都在这里吃成结构化结果，不向宿主抛；token 只从 credentialPath 读进内存/请求头，
 // 不写日志、不进返回值、不进 status。
 import { readFileSync } from 'node:fs'
+import { resolveGatewayTarget } from './config.mjs'
 
 /**
  * 读凭据文件里的 .token。读不到/坏 JSON/没有 token → null（不抛、不记录内容）。
@@ -50,7 +51,8 @@ export async function searchGateway({ cfg, query, signal, fetchImpl, now = () =>
     const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch
     if (typeof doFetch !== 'function') return finish({ detail: 'no-fetch' })
 
-    const token = readToken(cfg?.credentialPath)
+    const target = resolveGatewayTarget(cfg)
+    const token = readToken(target.credentialPath)
     if (!token) return finish({ detail: 'credential' })
 
     let bodyText
@@ -66,7 +68,7 @@ export async function searchGateway({ cfg, query, signal, fetchImpl, now = () =>
 
     let res
     try {
-      res = await doFetch(cfg.endpoint, {
+      res = await doFetch(target.endpoint, {
         method: 'POST',
         headers: {
           Authorization: 'Bearer ' + token,

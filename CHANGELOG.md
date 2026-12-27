@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-27（日）· SQLite 主库（迁移 + 只读读取）与设置页「SQLite 位置」开关
+
+### Added — gateway
+- `gateway/memory_core.py`：`XIKE_MEMORY_STORE=sqlite|pickle`（默认 `pickle`，不设即旧行为）。sqlite 模式启动走 `_load_from_sqlite()`：`PRAGMA integrity_check` → 读 `meta` → `chunks JOIN chunk_vectors ORDER BY ord` → 用现 `bm25_core` 口径建内存 BM25 → float32 BLOB 还原 → `faiss.IndexFlatIP(dim).add`；`/health` 新增 `store` 与 `store_info{integrity, meta_*, loaded_rows, vec_dim, counts_match, load_sec}`。`XIKE_SQLITE_PATH` 缺省 `<kb>/memory.sqlite3`。
+- sqlite 模式是**只读主库**：`upsert()` 返回 `{skipped:true, reason:"sqlite_store_readonly"}`、`_save()` 空操作（不写 pickle/faiss）；旧三件套只当迁移源与回滚。在线增量写入留待后续。
+- 新增 `scripts/migrate_to_sqlite.py`（三件套 → `memory.sqlite3`，WAL、单事务、写后回读校验）、`scripts/verify_sqlite_store.py`（SQLite vs 源三件套逐块字段 / 逐条向量 / 计数 / 顺序 / 维度，不一致退出码 1）、`scripts/sqlite_schema.sql`。
+- 表：`chunks(chunk_id PK, doc_id, date, speaker, text, turn_index, part_index, n_chars, content_sha256)`、`chunk_vectors(chunk_id PK, model, dim, vec BLOB float32, ord)`、`meta`、`stale_lists` / `stale_entries` / 视图 `v_chunk_stale`、`claims`（含 kind / lifecycle / eff_state / superseded_by / conflict_with / reason / run_id / updated_at）、`supersede_edges`、`claim_spans`（后三者空表、`quality='silver'`，不接在线）。
+- 原有 `stale_filter.py`、`_search_prefilter` 一行不动；过滤仍读 JSON 清单。
+
+### Added — plugin
+- 新配置键 `storageLocation`（`local` 默认 / `remote`）与 `remoteUrl`：设置页新增「SQLite 位置」卡；`local` = 网关与 SQLite 主库都在本机（走宿主 `endpoint`）；`remote` = 网关与 SQLite 在另一台机器、走 `remoteUrl`（`/kb/search` 完整 URL）；凭据仍从 `credentialPath` 读。搜索与 `/config` 代理统一经 `resolveGatewayTarget(cfg)`；不会跨机打开 SQLite 文件。
+
+### Verification
+- 参考部署（约 6.6k 块，1024 维）：迁移约 8.4s、库约 38MB；`verify_sqlite_store.py` 字段 0 不一致、向量 `max_abs_diff=0.0`、order/dim 0 坏、counts 全等、`pass=true`；`integrity_check=ok`。
+- 12 条固定 query 对 pickle 模式逐字节 **12/12** 一致；92 题 top_n=60 gold 命中持平；p50 1202→1201ms、p95 2092→2145ms；RSS 308→314MB；冷启动总起 8.6→10.2s（载入阶段 7.34→7.56s）。
+- sqlite 模式已在参考部署切换：`/health store=sqlite`、`counts_match=true`、`loaded_rows=6621`；现行意图查询仍 `stage=pre_rerank`、无 stale；`/kb/upsert` 返回 `sqlite_store_readonly`（预期）。
+- 插件测试 **44/44**（含新用例：存储位置 clamp / resolve / 远程请求地址）。
+
+---
+
 ## 2026-12-27（日）· 过期过滤前置到 RRF / rerank 之前（pre_rerank）
 
 ### Changed

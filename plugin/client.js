@@ -170,6 +170,11 @@ window.__ModuleLoader__.load({
             return
           }
         }
+        if (draft.storageLocation === 'remote') {
+          const u = String(draft.remoteUrl || '').trim()
+          if (!u) { setMsgKind('err'); setMsg('保存失败：远程模式要填远程记忆网关地址'); return }
+          if (!/^https?:\/\//i.test(u)) { setMsgKind('err'); setMsg('保存失败：远程记忆网关地址要以 http 或 https 开头'); return }
+        }
         const patch = {}
         Object.keys(draft).forEach(function (k) {
           if (!cfg || draft[k] !== cfg[k]) patch[k] = draft[k]
@@ -355,6 +360,28 @@ window.__ModuleLoader__.load({
           h('div', { id: id + '-hint', 'data-rm-note': '' }, hint))
       }
 
+      function selectRow(key, label, hint, options) {
+        const id = 'rm-' + key
+        const value = draft && typeof draft[key] === 'string' ? draft[key] : ''
+        return h('div', { key: key, 'data-rm-field': '' },
+          h('label', { htmlFor: id, 'data-rm-label': '' }, label),
+          h('select', { id: id, value: value, 'aria-describedby': id + '-hint', onChange: function (e) { setField(key, e.target.value) } },
+            options.map(function (o) { return h('option', { key: o[0], value: o[0] }, o[1]) })),
+          h('div', { id: id + '-hint', 'data-rm-note': '' }, hint))
+      }
+
+      function textRow(key, label, hint, placeholder) {
+        const id = 'rm-' + key
+        const value = draft && typeof draft[key] === 'string' ? draft[key] : ''
+        return h('div', { key: key, 'data-rm-field': '' },
+          h('label', { htmlFor: id, 'data-rm-label': '' }, label),
+          h('input', {
+            id: id, type: 'text', value: value, placeholder: placeholder || '', autoComplete: 'off',
+            'aria-describedby': id + '-hint', onChange: function (e) { setField(key, e.target.value) },
+          }),
+          h('div', { id: id + '-hint', 'data-rm-note': '' }, hint))
+      }
+
       if (loading && !draft) {
         return h('div', { 'data-rm-wrap': '' },
           h('div', { 'data-rm-card': '' }, h('div', { 'data-rm-note': '', role: 'status' }, '正在读取设置…')))
@@ -388,6 +415,18 @@ window.__ModuleLoader__.load({
         boolRow('dropWeak', '过滤弱结果', '网关标了 weak 或 matched 为 0 时当没命中，不注入（默认开）。'),
         boolRow('debug', '调试日志', '只影响日志详细度；不会记录 token、查询原文或召回正文（默认关）。'),
       ]
+
+      const storageUI = h('div', { key: 'storage-card', 'data-rm-card': '' },
+        h('div', { 'data-rm-h': '' }, 'SQLite 位置'),
+        selectRow('storageLocation', 'SQLite 数据库放在哪儿',
+          '本地＝记忆网关与它的 SQLite 主库都跑在这台机器上（开源单机默认）；远程＝网关和 SQLite 在另一台机器，插件经 HTTP 访问它（不会跨机打开 SQLite 文件）。',
+          [['local', '本地（本机 SQLite）'], ['remote', '远程（另一台机器上的网关）']]),
+        draft.storageLocation === 'remote'
+          ? textRow('remoteUrl', '远程记忆网关地址',
+            '填 /kb/search 的完整 URL（要带 http 或 https 前缀）。凭据仍读宿主配置的凭据文件（默认 ~/.dsh/memory-gateway/credential.json）。',
+            'memory.example.com:18000/kb/search')
+          : h('div', { 'data-rm-note': '' },
+            '本地模式：网关地址来自宿主配置（默认本机 127.0.0.1:18000/kb/search）；SQLite 文件路径由网关端 XIKE_SQLITE_PATH 决定（缺省放在 kb 目录下的 memory.sqlite3）。'))
 
       const backendUI = backendError
         ? h('div', { key: 'backend-err', 'data-rm-card': '' },
@@ -447,6 +486,7 @@ window.__ModuleLoader__.load({
         h('div', { 'data-rm-card': '' },
           h('div', { 'data-rm-h': '' }, '基本设置'),
           main),
+        storageUI,
         h('button', {
           type: 'button',
           'data-rm-advbtn': '',
